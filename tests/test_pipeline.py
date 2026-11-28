@@ -2,6 +2,7 @@
 import datetime
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -504,6 +505,27 @@ class Lockfiles(unittest.TestCase):
             "resolved": "https://registry.npmjs.org/qs/-/qs-6.14.1.tgz"}}})
         self.assertEqual(lockfiles._resolved(lock),
                          {"https://registry.npmjs.org/qs/-/qs-6.14.1.tgz"})
+
+    def test_repo_npmrc_blocks_regeneration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "web").mkdir()
+            (root / "web" / "package-lock.json").write_text("{}")
+            (root / ".npmrc").write_text("git=./evil.sh\n")
+            self.assertEqual(lockfiles.refresh(root, ["web/package.json"]),
+                             ([], ["web/package-lock.json"]))
+
+    @unittest.skipUnless(shutil.which("npm", path=policy.SAFE_PATH), "npm not installed")
+    def test_real_npm_regenerates_lockfile(self):
+        # Regression: userconfig and globalconfig both set to /dev/null made npm
+        # exit with "double-loading config", so no lockfile was ever regenerated.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "package.json").write_text('{"name": "app", "version": "1.0.0"}')
+            (root / "package-lock.json").write_text("{}")
+            self.assertEqual(lockfiles.refresh(root, ["package.json"]),
+                             (["package-lock.json"], []))
+            self.assertIn("lockfileVersion", (root / "package-lock.json").read_text())
 
     def test_lockfiles_for(self):
         self.assertIn("package-lock.json", policy.lockfiles_for("web/package.json"))

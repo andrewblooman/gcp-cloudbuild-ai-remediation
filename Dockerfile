@@ -23,15 +23,15 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
  && npm cache clean --force \
  && useradd --create-home --uid 10001 remediator
 
-# Root-owned and read-only, so the user Claude runs as cannot change its own
-# rules. --chmod matters: a checkout on Windows or a permissive umask would
-# otherwise copy the files in world-writable.
-COPY --chmod=0644 managed-settings.json /etc/claude-code/managed-settings.json
-COPY --chmod=0755 skills/ /home/remediator/.claude/skills/
-COPY --chmod=0644 *.py remediation.schema.json /app/
-COPY --chmod=0755 templates/ /app/templates/
-RUN chmod 0755 /app /etc/claude-code \
- && chown remediator:remediator /home/remediator/.claude \
+# Root-owned, so the user Claude runs as cannot change its own rules. COPY
+# keeps the build context's file modes: build from a Linux checkout with a
+# normal umask (022), never from a Windows or WSL /mnt/ path, or these files
+# land world-writable. Check with stat inside the image.
+COPY managed-settings.json /etc/claude-code/managed-settings.json
+COPY skills/ /home/remediator/.claude/skills/
+COPY *.py remediation.schema.json /app/
+COPY templates/ /app/templates/
+RUN chown remediator:remediator /home/remediator/.claude \
  && mkdir /work && chown remediator:remediator /work
 
 USER remediator
