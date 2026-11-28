@@ -23,20 +23,34 @@ def _resolved(lock_text):
             if isinstance(entry, dict) and isinstance(entry.get("resolved"), str)}
 
 
+def _has_project_npmrc(work_tree, directory):
+    """Whether this folder, or one above it inside the clone, has a .npmrc."""
+    root = Path(work_tree)
+    inside = [d for d in (directory, *directory.parents) if d == root or root in d.parents]
+    return any(os.path.lexists(d / ".npmrc") for d in inside)
+
+
 def _npm(work_tree, manifest, lock, registry):
     directory = Path(work_tree) / PurePosixPath(manifest).parent
     lock_path = Path(work_tree) / lock
     before = lock_path.read_text(encoding="utf-8")
+    if _has_project_npmrc(work_tree, directory):
+        return False  # a repo .npmrc can name programs for npm to run
     with tempfile.TemporaryDirectory() as home:
+        # npm refuses to load one file as both the user and the global config
+        user, shared = Path(home) / "user-npmrc", Path(home) / "global-npmrc"
+        user.touch()
+        shared.touch()
         env = {"PATH": policy.SAFE_PATH, "HOME": home,
                "npm_config_ignore_scripts": "true",
-               "npm_config_userconfig": os.devnull,
-               "npm_config_globalconfig": os.devnull,
+               "npm_config_userconfig": str(user),
+               "npm_config_globalconfig": str(shared),
                "npm_config_update_notifier": "false"}
         try:
             done = subprocess.run(
                 ["npm", "install", "--package-lock-only", "--ignore-scripts",
-                 "--no-audit", "--no-fund", f"--registry={registry}"],
+                 "--no-audit", "--no-fund", f"--registry={registry}",
+                 "--git=/usr/bin/git"],
                 cwd=directory, env=env, capture_output=True, timeout=300)
             ok = done.returncode == 0
         except subprocess.TimeoutExpired:
