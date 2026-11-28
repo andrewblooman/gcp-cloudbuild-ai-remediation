@@ -13,6 +13,13 @@ import urllib.request
 
 TAG = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
 VERSION = re.compile(r"\d+(?:\.\d+)*")
+# Registry host[:port] and repository path, per the OCI distribution spec.
+# Anything else (#, ?, @, backslash, spaces, uppercase) could change where urllib sends
+# the request while a suffix check on the raw string still passes.
+_LABEL = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
+REGISTRY = re.compile(rf"{_LABEL}(?:\.{_LABEL})*(?::\d{{1,5}})?")
+_COMPONENT = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
+REPOSITORY = re.compile(rf"{_COMPONENT}(?:/{_COMPONENT})*")
 MANIFEST_TYPES = ", ".join([
     "application/vnd.oci.image.index.v1+json",
     "application/vnd.docker.distribution.manifest.list.v2+json",
@@ -129,9 +136,21 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect)
 
 
-def is_google_registry(host):
-    """Exact host checks: endswith("gcr.io") would also match "evilgcr.io"."""
-    return host == "gcr.io" or host.endswith(".gcr.io") or host.endswith(".pkg.dev")
+def valid_registry(registry, repository):
+    return bool(REGISTRY.fullmatch(registry) and REPOSITORY.fullmatch(repository))
+
+
+def is_google_registry(registry):
+    """True only for hosts that get our GCP token: gcr.io, *.gcr.io and
+    *-docker.pkg.dev. The host is validated first, then decided on the hostname
+    as urllib parses it, so "evil.example#.pkg.dev" cannot pass a suffix check
+    while the request goes to evil.example. A port means not Google."""
+    if not REGISTRY.fullmatch(registry) or ":" in registry:
+        return False
+    host = urllib.parse.urlsplit(f"https://{registry}/").hostname
+    if host != registry:
+        return False
+    return host == "gcr.io" or host.endswith(".gcr.io") or host.endswith("-docker.pkg.dev")
 
 
 def _get(url, headers, method="GET"):
@@ -154,6 +173,8 @@ class Registry:
     """Minimal OCI distribution client: tags and digests, read only."""
 
     def __init__(self, registry, repository, gcp_token):
+        if not valid_registry(registry, repository):
+            raise ValueError("Unexpected registry or repository")
         self.base = f"https://{registry}/v2/{repository}"
         self.headers = {}
         if is_google_registry(registry):
@@ -175,6 +196,8 @@ class Registry:
         return json.loads(body).get("tags") or []
 
     def digest(self, tag):
+        if not TAG.fullmatch(tag):
+            return ""
         headers, _ = self._call(f"/manifests/{tag}", {"Accept": MANIFEST_TYPES}, "HEAD")
         value = headers.get("Docker-Content-Digest", "")
         return value if re.fullmatch(r"sha256:[a-f0-9]{64}", value) else ""
@@ -182,6 +205,8 @@ class Registry:
 
 def _docker_hub_tags(repository, tag):
     """Docker Hub has thousands of tags; its API can filter by name and gives digests."""
+    if not REPOSITORY.fullmatch(repository):
+        raise ValueError("Unexpected repository")
     namespace, name = repository.split("/", 1)
     parts = _split_version(tag)
     name_filter = ""

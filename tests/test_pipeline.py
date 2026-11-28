@@ -186,6 +186,26 @@ class BaseImages(unittest.TestCase):
         self.assertTrue(base_images.is_google_registry("eu.gcr.io"))
         self.assertFalse(base_images.is_google_registry("evilgcr.io"))
         self.assertFalse(base_images.is_google_registry("gcr.io.evil.example"))
+        self.assertFalse(base_images.is_google_registry("evil.pkg.dev"))
+        self.assertFalse(base_images.is_google_registry("gcr.io:8443"))
+
+    def test_google_registry_rejects_url_tricks(self):
+        # Each would pass a raw suffix check while urllib connects to evil.example
+        for host in ("evil.example#.pkg.dev", "evil.example#x-docker.pkg.dev",
+                     "evil.example?.gcr.io", "evil.example\\.gcr.io",
+                     "user@evil.example.gcr.io", "evil.example/.gcr.io",
+                     "EU.GCR.IO", " gcr.io"):
+            self.assertFalse(base_images.is_google_registry(host), host)
+
+    def test_untrusted_from_line_never_gets_gcp_token(self):
+        def token():
+            raise AssertionError("GCP token requested for an untrusted host")
+        for ref in ("evil.example#-docker.pkg.dev/p/r:1.2.3",
+                    "evil.example?.gcr.io/p/r:1.2.3",
+                    "europe-west2-docker.pkg.dev/p/r#frag:1.2.3"):
+            [entry] = base_images.candidates({"Dockerfile": f"FROM {ref}\n"}, token)
+            self.assertEqual(entry["lookup_error"], "ValueError", ref)
+            self.assertEqual(entry["candidates"], [])
 
     def test_parse_ref(self):
         self.assertEqual(base_images.parse_ref("python:3.12"),
