@@ -1,0 +1,8 @@
+*
+!Dockerfile
+!*.py
+!remediation.schema.json
+!managed-settings.json
+!skills/
+!templates/
+**/__pycache__

@@ -1,0 +1,58 @@
+# rescan.yaml (security repo): run nightly from Cloud Scheduler. Finds the image
+# digests that Cloud Run is actually serving and scans each one again, so a CVE
+# published after release is caught without anyone pushing a new image.
+#
+# For GKE, add a step that runs:
+#   kubectl get pods -A -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.imageID}{"\n"}{end}{end}'
+# and appends "<digest> gke:<cluster>/<namespace>" lines to running.txt.
+substitutions:
+  _REGION: europe-west2
+  _ALLOWED_PREFIX: ${_REGION}-docker.pkg.dev/${PROJECT_ID}/apps/
+  _SCAN_TRIGGER: scan-image
+  _SDK_IMAGE: gcr.io/google.com/cloudsdktool/cloud-sdk:slim@sha256:REPLACE_WITH_VERIFIED_DIGEST
+
+steps:
+  - id: find-running-images
+    name: ${_SDK_IMAGE}
+    entrypoint: bash
+    args:
+      - -ec
+      - |
+        python3 - ${_REGION} ${_ALLOWED_PREFIX} > /workspace/running.txt <<'EOF'
+        import collections, json, subprocess, sys
+        region, prefix = sys.argv[1], sys.argv[2]
+
+        def gcloud(*args):
+            out = subprocess.run(["gcloud", *args, f"--region={region}", "--format=json"],
+                                 check=True, capture_output=True, text=True).stdout
+            return json.loads(out)
+
+        running = collections.defaultdict(set)
+        for service in gcloud("run", "services", "list"):
+            name = service["metadata"]["name"]
+            for target in service.get("status", {}).get("traffic", []):
+                if not target.get("percent") or not target.get("revisionName"):
+                    continue
+                revision = gcloud("run", "revisions", "describe", target["revisionName"])
+                digest = revision.get("status", {}).get("imageDigest", "")
+                if digest.startswith(prefix):
+                    running[digest].add(f"run:{region}/{name}")
+        for digest, where in sorted(running.items()):
+            print(digest, ";".join(sorted(where)))
+        EOF
+        cat /workspace/running.txt
+
+  - id: scan-each
+    name: ${_SDK_IMAGE}
+    entrypoint: bash
+    args:
+      - -ec
+      - |
+        while read -r ref where; do
+          gcloud builds triggers run ${_SCAN_TRIGGER} --branch=main \
+            --substitutions="_IMAGE_REF=$$ref,_DEPLOYMENTS=$$where"
+        done < /workspace/running.txt
+
+options:
+  dynamicSubstitutions: true
+  logging: CLOUD_LOGGING_ONLY

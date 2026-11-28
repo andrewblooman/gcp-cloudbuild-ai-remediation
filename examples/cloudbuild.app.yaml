@@ -1,0 +1,22 @@
+# cloudbuild.yaml (app repo): build, label and push. Nothing else.
+substitutions:
+  _IMAGE: europe-west2-docker.pkg.dev/${PROJECT_ID}/apps/my-app
+  _DOCKER_BUILDER: gcr.io/cloud-builders/docker@sha256:REPLACE_WITH_VERIFIED_DIGEST
+
+steps:
+  - name: ${_DOCKER_BUILDER}
+    args:
+      - build
+      - --label=image_source=https://github.com/$REPO_FULL_NAME
+      - --label=org.opencontainers.image.source=https://github.com/$REPO_FULL_NAME
+      - --label=image_revision=$COMMIT_SHA
+      - --label=org.opencontainers.image.revision=$COMMIT_SHA
+      - --tag=${_IMAGE}:$SHORT_SHA
+      - .
+
+images:
+  - ${_IMAGE}:$SHORT_SHA
+
+options:
+  dynamicSubstitutions: true
+  logging: CLOUD_LOGGING_ONLY

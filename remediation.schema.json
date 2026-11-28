@@ -1,0 +1,58 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["status", "summary", "fixed", "outstanding", "lockfiles", "test_notes"],
+  "properties": {
+    "status": { "enum": ["fixed", "partial", "no_safe_fix"] },
+    "summary": { "type": "string", "maxLength": 500 },
+    "fixed": {
+      "type": "array",
+      "maxItems": 200,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "kind", "file", "package", "from", "to", "change"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[A-Z][A-Z0-9]*-[A-Za-z0-9._:-]{1,64}$" },
+          "kind": { "enum": ["base_image", "os_package", "app_dependency"] },
+          "file": { "type": "string", "maxLength": 300 },
+          "package": { "type": "string", "maxLength": 200 },
+          "from": { "type": "string", "maxLength": 200 },
+          "to": { "type": "string", "maxLength": 200 },
+          "change": { "type": "string", "maxLength": 300 }
+        }
+      }
+    },
+    "outstanding": {
+      "type": "array",
+      "maxItems": 200,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "category", "reason"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[A-Z][A-Z0-9]*-[A-Za-z0-9._:-]{1,64}$" },
+          "category": {
+            "enum": [
+              "needs_major_upgrade",
+              "no_candidate_version",
+              "digest_unavailable",
+              "rebuild_only",
+              "lockfile_only",
+              "transitive_unsupported",
+              "not_found_in_repo",
+              "other"
+            ]
+          },
+          "reason": { "type": "string", "maxLength": 300 }
+        }
+      }
+    },
+    "lockfiles": {
+      "type": "array",
+      "maxItems": 20,
+      "items": { "type": "string", "maxLength": 300 }
+    },
+    "test_notes": { "type": "string", "maxLength": 500 }
+  }
+}

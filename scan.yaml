@@ -1,0 +1,91 @@
+# scan.yaml (security repo): scan one image digest and, only if needed, start the
+# remediation job. Run by the Pub/Sub trigger on push and by rescan.yaml nightly.
+substitutions:
+  _IMAGE_REF: ''
+  _DEPLOYMENTS: ''
+  _REGION: europe-west2
+  _ALLOWED_PREFIX: ${_REGION}-docker.pkg.dev/${PROJECT_ID}/apps/
+  _BUCKET: my-project-trivy-reports
+  _JOB: vuln-remediator
+  _TRIVY_IMAGE: aquasec/trivy@sha256:REPLACE_WITH_VERIFIED_DIGEST
+  _SDK_IMAGE: gcr.io/google.com/cloudsdktool/cloud-sdk:slim@sha256:REPLACE_WITH_VERIFIED_DIGEST
+
+steps:
+  - id: check-image
+    name: ${_SDK_IMAGE}
+    entrypoint: bash
+    env:
+      - IMAGE_REF=${_IMAGE_REF}
+      - ALLOWED_PREFIX=${_ALLOWED_PREFIX}
+      - DEPLOYMENTS=${_DEPLOYMENTS}
+    args:
+      - -ec
+      - |
+        # Our registry, pinned by digest, and nothing else (no commas, no spaces)
+        image_re='^[a-z0-9][a-z0-9._/-]*@sha256:[a-f0-9]{64}$$'
+        where_re='^[A-Za-z0-9._:/;-]*$$'
+        rest=$${IMAGE_REF#"$$ALLOWED_PREFIX"}
+        if [[ $$rest == "$$IMAGE_REF" || ! $$rest =~ $$image_re ]]; then
+          echo "Unexpected image"; exit 1
+        fi
+        [[ $$DEPLOYMENTS =~ $$where_re ]] || { echo "Bad deployments"; exit 1; }
+        printf '%s' "$$IMAGE_REF" > /workspace/image_ref
+        printf '%s' "$$DEPLOYMENTS" > /workspace/deployments
+
+  - id: trivy-scan
+    name: ${_TRIVY_IMAGE}
+    entrypoint: sh
+    args:
+      - -c
+      - |
+        rc=0
+        trivy image \
+          --scanners vuln \
+          --severity CRITICAL \
+          --ignore-unfixed \
+          --exit-code 10 \
+          --format json \
+          --output /workspace/trivy.json \
+          "$$(cat /workspace/image_ref)" || rc=$$?
+        case $$rc in
+          0)  echo "No fixable critical CVEs" ;;
+          10) touch /workspace/has_findings ;;
+          *)  echo "Scanner failed"; exit $$rc ;;
+        esac
+
+  - id: start-remediation
+    name: ${_SDK_IMAGE}
+    entrypoint: bash
+    args:
+      - -ec
+      - |
+        [[ -f /workspace/has_findings ]] || exit 0
+        image_ref=$$(cat /workspace/image_ref)
+        # One run per image and set of findings. The object name is the lock:
+        # parallel builds for the same digest (several tags, a re-tag, the
+        # nightly rescan) race to create it, and only one wins.
+        key=$$(python3 - /workspace/trivy.json <<'EOF'
+        import hashlib, json, sys
+        report = json.load(open(sys.argv[1]))
+        pairs = sorted({v["VulnerabilityID"] + ":" + v["PkgName"]
+                        for r in report.get("Results") or []
+                        for v in r.get("Vulnerabilities") or []})
+        print(hashlib.sha256("\n".join(pairs).encode()).hexdigest()[:16])
+        EOF
+        )
+        REPORT=gs://${_BUCKET}/$${image_ref##*@sha256:}/$$key/trivy.json
+        if ! gcloud storage cp --if-generation-match=0 /workspace/trivy.json "$$REPORT"; then
+          if gcloud storage objects describe "$$REPORT" > /dev/null 2>&1; then
+            echo "Already handled this image and set of findings"; exit 0
+          fi
+          echo "Could not upload the report"; exit 1
+        fi
+        gcloud run jobs execute ${_JOB} \
+          --region=${_REGION} \
+          --update-env-vars="^|^IMAGE_REF=$$image_ref|REPORT_URI=$$REPORT|DEPLOYMENTS=$$(cat /workspace/deployments)" \
+          --async
+
+options:
+  dynamicSubstitutions: true
+  substitutionOption: ALLOW_LOOSE
+  logging: CLOUD_LOGGING_ONLY

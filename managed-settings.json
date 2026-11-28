@@ -1,0 +1,30 @@
+{
+  "permissions": {
+    "deny": [
+      "Bash",
+      "Write",
+      "WebFetch",
+      "WebSearch",
+      "NotebookEdit",
+      "Read(//proc/**)",
+      "Read(//app/**)",
+      "Read(//work/git/**)",
+      "Edit(//work/git/**)",
+      "Edit(//app/**)",
+      "Edit(//etc/**)",
+      "Edit(~/.claude/**)"
+    ],
+    "disableBypassPermissionsMode": "disable"
+  },
+  "allowManagedHooksOnly": true,
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|MultiEdit|Write|NotebookEdit",
+        "hooks": [
+          { "type": "command", "command": "python3.14 -B /app/edit_policy.py" }
+        ]
+      }
+    ]
+  }
+}
