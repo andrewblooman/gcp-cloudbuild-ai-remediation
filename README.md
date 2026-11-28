@@ -311,11 +311,16 @@ gcloud run jobs deploy vuln-remediator \
   --set-env-vars="^|^REPORT_BUCKET=$BUCKET|ALLOWED_PREFIX=$AR/apps/|GITHUB_ORG=my-org|GH_APP_ID=123456|GH_INSTALLATION_ID=7890123|LINEAR_TEAM_ID=YOUR_TEAM_ID|REPO_ALLOWLIST=my-app,payments-api" \
   --set-secrets=ANTHROPIC_API_KEY=anthropic-api-key:1,LINEAR_API_KEY=linear-api-key:1,GH_APP_KEY=github-app-key:1
 
-# Let the scan build start this one job with per-run settings
-gcloud run jobs add-iam-policy-binding vuln-remediator --region="$REGION" \
-  --member="serviceAccount:$(sa image-scanner)" \
-  --role=roles/run.jobsExecutorWithOverrides
+# Let the scan build start this one job with per-run settings. Both roles are
+# needed: the executor role has no run.jobs.get, which `gcloud run jobs execute`
+# calls first.
+for role in roles/run.jobsExecutorWithOverrides roles/run.viewer; do
+  gcloud run jobs add-iam-policy-binding vuln-remediator --region="$REGION" \
+    --member="serviceAccount:$(sa image-scanner)" --role="$role"
+done
 ```
+
+Grant both before the first scan. `scan.yaml` writes the report (the lock) before it starts the job, so a failed start leaves that image and set of findings skipped until the lock expires.
 
 Cloud Run job storage is held in memory, so size `--memory` for your largest repository. The job needs outbound HTTPS to the Claude API, GitHub, Linear, your registries, the npm registry, Cloud Storage, CISA and FIRST.
 
@@ -363,6 +368,14 @@ App builds must record where each image came from. Copy [`examples/cloudbuild.ap
 - --label=image_revision=$COMMIT_SHA
 ```
 
+Before you run it, set `_IMAGE` to the app's path in the `apps` registry from step 3. The example hard-codes `europe-west2` and `my-app`:
+
+```bash
+echo "$AR/apps/<app-name>"     # use this as _IMAGE
+```
+
+The path must sit under `_ALLOWED_PREFIX`, or the scan rejects the image.
+
 ### 14. Test it
 
 Start with one low-risk repository. Push an image from it that has a known critical, fixable CVE (an old patch release of a base image works well), then follow it through:
@@ -388,7 +401,7 @@ Finally, create a Cloud Monitoring alert for failed job executions. Failures tha
 | `Unexpected image` | `_ALLOWED_PREFIX` in `scan.yaml` matches the registry path |
 | Trivy cannot pull the image | `image-scanner` has Artifact Registry Reader. Trivy authentication from Cloud Build has not been tested end to end |
 | `Could not upload the report` | The bucket name and the scanner's two storage roles |
-| Permission denied on `run.jobs.get` when starting the job | Also grant `image-scanner` `roles/run.viewer` on the job |
+| Permission denied on `run.jobs.get` when starting the job | `image-scanner` needs `roles/run.viewer` on the job as well as the executor role (step 11). Then delete the lock (next row) to retry |
 | `Already handled this image and set of findings` | Expected. To retry, delete the lock: `gcloud storage rm --recursive "gs://$BUCKET/<digest without sha256:>/"` |
 | `Untrusted image_source label` | The label points to `GITHUB_ORG`, and the repo is on `REPO_ALLOWLIST` if you set one |
 | Claude Code stops | The API key, its spend limit, `CLAUDE_MAX_TURNS` and `CLAUDE_MAX_BUDGET_USD` |
