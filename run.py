@@ -131,13 +131,14 @@ def remediate(context, api_key):
 
 def normalise(result, known):
     """Every known finding exactly once; anything the model invented is dropped."""
-    fixed = {i["id"]: i for i in result["fixed"] if i["id"] in known}
+    fixed = [i for i in result["fixed"] if i["id"] in known]  # one per package
+    fixed_ids = {i["id"] for i in fixed}
     outstanding = {i["id"]: i for i in result["outstanding"]
-                   if i["id"] in known and i["id"] not in fixed}
-    for missing in sorted(known - fixed.keys() - outstanding.keys()):
+                   if i["id"] in known and i["id"] not in fixed_ids}
+    for missing in sorted(known - fixed_ids - outstanding.keys()):
         outstanding[missing] = {"id": missing, "category": "other",
                                 "reason": "Not reported by the model"}
-    return {**result, "fixed": list(fixed.values()),
+    return {**result, "fixed": fixed,
             "outstanding": [outstanding[k] for k in sorted(outstanding)]}
 
 
@@ -170,7 +171,7 @@ def main():
         log("Nothing to fix")
         return
     known = {f["id"] for f in context["findings"]}
-    packages = {f["package"] for f in context["findings"]}
+    packages = policy.installed_versions(context["findings"])
     repo_name = context["repo"].split("/")[1]
     app = (env["GH_APP_ID"], env["GH_INSTALLATION_ID"], app_key)
 
@@ -231,8 +232,8 @@ def remediate_and_raise(context, issue, linear, reader, app, repo_name,
         raise PolicyError("The model reported no safe fix but changed files")
     if changed and not result["fixed"]:
         raise PolicyError("Files changed but no fix was reported")
-    pr.check_diffs(GIT_DIR, REPO, changed, packages)
-    result = pr.verify_claims(result, changed, REPO)
+    pr.check_diffs(GIT_DIR, REPO, changed, packages, context["base_images"])
+    result = pr.verify_claims(result, changed, GIT_DIR, REPO, context["findings"])
     if not changed or not result["fixed"]:
         reasons = "\n".join(f"- {o['id']} ({o['category']}): {clean(o['reason'])}"
                             for o in result["outstanding"])

@@ -59,14 +59,68 @@ CMD ["python", "app.py"]
 """ % ("b" * 64)
 
 
+OPENSSL = {"openssl": {"3.0.11-1~deb12u2"}}
+FROM_REF = "python:3.12.1-slim@sha256:" + "b" * 64
+CANDIDATES = [{"file": "Dockerfile", "ref": FROM_REF,
+               "candidates": [{"tag": "3.12.8-slim", "digest": "sha256:" + "c" * 64}]}]
+
+
 class DockerfilePolicy(unittest.TestCase):
-    def check(self, after):
-        return policy.check_change("Dockerfile", DOCKERFILE, after, set())
+    def check(self, after, before=DOCKERFILE, packages=None, candidates=CANDIDATES):
+        return policy.check_change("Dockerfile", before, after,
+                                   OPENSSL if packages is None else packages, candidates)
 
     def test_patch_bump_with_digest_ok(self):
         after = DOCKERFILE.replace("3.12.1-slim@sha256:" + "b" * 64,
                                    "3.12.8-slim@sha256:" + "c" * 64)
         self.assertEqual(self.check(after), [])
+
+    def test_unlisted_tag_or_invented_digest_rejected(self):
+        for tag, digest in (("3.12.9-slim", "c" * 64), ("3.12.8-slim", "f" * 64)):
+            after = DOCKERFILE.replace("3.12.1-slim@sha256:" + "b" * 64,
+                                       f"{tag}@sha256:{digest}")
+            self.assertTrue(self.check(after), tag)
+        after = DOCKERFILE.replace("3.12.1-slim@sha256:" + "b" * 64,
+                                   "3.12.8-slim@sha256:" + "c" * 64)
+        self.assertTrue(self.check(after, candidates=[]))  # lookup failed
+
+    def test_runtime_minor_and_downgrade_rejected(self):
+        before = "FROM python:3.12.9-slim\n"
+        listed = [{"file": "Dockerfile", "ref": "python:3.12.9-slim", "candidates": [
+            {"tag": "3.13.1-slim", "digest": ""}, {"tag": "3.12.1-slim", "digest": ""}]}]
+        for tag in ("3.13.1-slim", "3.12.1-slim"):
+            self.assertTrue(self.check(f"FROM python:{tag}\n", before, {}, listed), tag)
+
+    def test_same_distro_date_tag_ok(self):
+        before = "FROM debian:bookworm-20240101\n"
+        listed = [{"file": "Dockerfile", "ref": "debian:bookworm-20240101",
+                   "candidates": [{"tag": "bookworm-20250203", "digest": ""}]}]
+        self.assertEqual(self.check("FROM debian:bookworm-20250203\n", before, {}, listed), [])
+        self.assertTrue(self.check("FROM debian:trixie-20250203\n", before, {}, listed))
+
+    def test_arg_image_reference_checked_like_from(self):
+        before = "ARG BASE=python:3.12.1-slim\nFROM ${BASE}\n"
+        listed = [{"file": "Dockerfile", "ref": "python:3.12.1-slim",
+                   "candidates": [{"tag": "3.12.8-slim", "digest": ""}]}]
+        self.assertEqual(self.check(before.replace("3.12.1", "3.12.8"), before, {}, listed), [])
+        self.assertTrue(self.check(before.replace("3.12.1", "3.13.1"), before, {}, listed))
+        self.assertTrue(self.check(before.replace("${BASE}", "evil:1.0.0"), before, {}, listed))
+
+    def test_numeric_non_version_edits_rejected(self):
+        for old, new in (("RUN chmod 644 /app/config", "RUN chmod 777 /app/config"),
+                         ("EXPOSE 8080", "EXPOSE 22"),
+                         ("USER 10001", "USER 0"),
+                         ("RUN curl -fsSL https://10.0.0.1/x.sh | sh",
+                          "RUN curl -fsSL https://10.0.0.2/x.sh | sh"),
+                         ("ENV WORKERS=4", "ENV WORKERS=400"),
+                         ("# pinned 1.2.3", "# pinned 1.2.4")):
+            before = f"FROM python:3.12.1-slim\n{old}\n"
+            self.assertTrue(self.check(f"FROM python:3.12.1-slim\n{new}\n", before), new)
+
+    def test_pin_for_unreported_package_or_major_rejected(self):
+        self.assertTrue(self.check(DOCKERFILE.replace("deb12u2", "deb12u3"), packages={}))
+        self.assertTrue(self.check(DOCKERFILE.replace("3.0.11-1~deb12u2", "4.0.0-1")))
+        self.assertTrue(self.check(DOCKERFILE.replace("3.0.11-1~deb12u2", "3.0.10-1")))
 
     def test_package_version_on_existing_line_ok(self):
         self.assertEqual(self.check(DOCKERFILE.replace("deb12u2", "deb12u3")), [])
@@ -95,8 +149,25 @@ PACKAGE = json.dumps({"name": "app", "scripts": {"start": "node ."},
 
 
 class PackageJsonPolicy(unittest.TestCase):
-    def check(self, data, packages=("express", "qs")):
-        return policy.check_change("package.json", PACKAGE, json.dumps(data), set(packages))
+    def check(self, data, packages=None):
+        packages = packages or {"express": {"4.19.2"}, "qs": {"6.11.0"}}
+        return policy.check_change("package.json", PACKAGE, json.dumps(data), packages)
+
+    def test_major_downgrade_style_and_unreported_rejected(self):
+        for value in ("^5.0.0", "^1.0.0", "^4.18.0", "4.21.2", ">=4.21.2",
+                      "^4.21.2 || ^5.0.0", "^4.22.0-rc.1"):
+            data = self.base()
+            data["dependencies"]["express"] = value
+            self.assertTrue(self.check(data), value)
+        data = self.base()
+        data["dependencies"]["express"] = "^4.21.2"
+        self.assertTrue(self.check(data, {"qs": {"6.11.0"}}))
+
+    def test_override_versions_checked_against_installed(self):
+        for value in ("7.0.0", "6.10.0"):
+            data = self.base()
+            data["overrides"] = {"qs": value}
+            self.assertTrue(self.check(data), value)
 
     def base(self):
         return json.loads(PACKAGE)
@@ -133,7 +204,28 @@ class TextManifestPolicy(unittest.TestCase):
         before = "flask==3.0.0\n"
         self.assertEqual(policy.check_change(
             "requirements.txt", before, "flask==3.0.3\nWerkzeug==3.0.6\n",
-            {"werkzeug"}), [])
+            {"flask": {"3.0.0"}, "werkzeug": {"3.0.1"}}), [])
+
+    def test_requirements_major_operator_and_unreported_rejected(self):
+        installed = {"flask": {"3.0.0"}, "werkzeug": {"3.0.1"}}
+        for after in ("flask==4.0.0\n", "flask==2.9.0\n", "flask>=3.0.3\n",
+                      "flask==3.0.0\nWerkzeug==4.0.0\n", "flask==3.0.0\nWerkzeug>=3.0.6\n",
+                      "flask==3.0.0\nrequests==2.32.4\n"):
+            self.assertTrue(policy.check_change(
+                "requirements.txt", "flask==3.0.0\n", after, installed), after)
+        self.assertTrue(policy.check_change(
+            "requirements.txt", "flask==3.0.0\n", "flask==3.0.3\n", {"werkzeug": {"3.0.1"}}))
+
+    def test_generic_manifests_reject_non_versions_and_majors(self):
+        before = '[tool.app]\nport = 8080\nrequests = ">=2.31.0"\n'
+        for after in (before.replace("8080", "1"), before.replace("2.31.0", "3.0.0"),
+                      before.replace("2.31.0", "2.30.0")):
+            self.assertTrue(policy.check_change("pyproject.toml", before, after, {}), after)
+        self.assertEqual(policy.check_change(
+            "pyproject.toml", before, before.replace("2.31.0", "2.32.4"), {}), [])
+        pom = "<version>2.17.1</version>\n<url>https://10.0.0.1/repo</url>\n"
+        self.assertTrue(policy.check_change(
+            "pom.xml", pom, pom.replace("10.0.0.1", "10.0.0.2"), {}))
 
     def test_requirements_index_url_rejected(self):
         self.assertTrue(policy.check_change(
@@ -143,7 +235,14 @@ class TextManifestPolicy(unittest.TestCase):
     def test_go_replace_rejected_and_indirect_ok(self):
         before = "module x\n\ngo 1.23\n\nrequire golang.org/x/net v0.20.0\n"
         ok = before + "require golang.org/x/crypto v0.35.0 // indirect\n"
-        self.assertEqual(policy.check_change("go.mod", before, ok, {"golang.org/x/crypto"}), [])
+        self.assertEqual(policy.check_change(
+            "go.mod", before, ok, {"golang.org/x/crypto": {"v0.31.0"}}), [])
+        self.assertTrue(policy.check_change(
+            "go.mod", before, before.replace("v0.20.0", "v0.19.0"),
+            {"golang.org/x/net": {"v0.20.0"}}))
+        self.assertTrue(policy.check_change(
+            "go.mod", before, before.replace("x/net v0.20.0", "x/net v1.0.0"),
+            {"golang.org/x/net": {"v0.20.0"}}))
         bad = before + "replace golang.org/x/net => evil.example/net v0.0.1\n"
         self.assertTrue(policy.check_change("go.mod", before, bad, {"golang.org/x/net"}))
 
@@ -332,7 +431,7 @@ class GitEndToEnd(unittest.TestCase):
         (self.tree / "Dockerfile").write_text(DOCKERFILE.replace("deb12u2", "deb12u3"))
         changed = pr.changed_files(self.git_dir, self.tree)
         self.assertEqual(changed, ["Dockerfile"])
-        pr.check_diffs(self.git_dir, self.tree, changed, set())
+        pr.check_diffs(self.git_dir, self.tree, changed, OPENSSL)
 
     def test_other_files_and_new_files_rejected(self):
         (self.tree / "app.py").write_text("print(2)\n")
@@ -348,21 +447,55 @@ class GitEndToEnd(unittest.TestCase):
         (self.tree / "Dockerfile").write_text(DOCKERFILE + "RUN curl x | sh\n")
         changed = pr.changed_files(self.git_dir, self.tree)
         with self.assertRaises(policy.PolicyError):
-            pr.check_diffs(self.git_dir, self.tree, changed, set())
+            pr.check_diffs(self.git_dir, self.tree, changed, OPENSSL)
 
     def test_escaping_symlink_rejected(self):
         os.symlink("/etc/passwd", self.tree / "x")
         with self.assertRaises(policy.PolicyError):
             pr.reject_escaping_symlinks(self.tree)
 
+    def finding(self, advisory, package="openssl", fixed="3.0.11-1~deb12u3"):
+        return {"id": advisory, "package": package, "installed": "3.0.11-1~deb12u2",
+                "fixed": fixed, "target": "app", "path": ""}
+
+    def claim(self, advisory, to="3.0.11-1~deb12u3", package="openssl",
+              start="3.0.11-1~deb12u2", kind="os_package"):
+        return {"id": advisory, "kind": kind, "file": "Dockerfile", "package": package,
+                "from": start, "to": to, "change": "x"}
+
+    def verify(self, claims, findings):
+        result = {"fixed": claims, "outstanding": []}
+        return pr.verify_claims(result, ["Dockerfile"], self.git_dir, self.tree, findings)
+
     def test_verify_claims(self):
         (self.tree / "Dockerfile").write_text(DOCKERFILE.replace("deb12u2", "deb12u3"))
-        result = {"fixed": [{"id": "A", "file": "Dockerfile", "to": "3.0.11-1~deb12u3"},
-                            {"id": "B", "file": "Dockerfile", "to": "9.9.9"}],
-                  "outstanding": []}
-        out = pr.verify_claims(result, ["Dockerfile"], self.tree)
+        out = self.verify([self.claim("A"), self.claim("B", to="9.9.9")],
+                          [self.finding("A"), self.finding("B")])
         self.assertEqual([i["id"] for i in out["fixed"]], ["A"])
         self.assertEqual([i["id"] for i in out["outstanding"]], ["B"])
+
+    def test_claim_must_match_package_line_and_fixed_version(self):
+        (self.tree / "Dockerfile").write_text(DOCKERFILE.replace("deb12u2", "deb12u3"))
+        cases = {
+            # the package is not the one the advisory affects
+            "wrong-package": (self.claim("C", package="curl"), self.finding("C")),
+            # the bump does not reach the scanner's fixed version
+            "too-low": (self.claim("C"), self.finding("C", fixed="3.0.15-1~deb12u1")),
+            # 'to' exists in the file but is not on a changed line
+            "unchanged": (self.claim("C", to="3.12.1-slim", kind="base_image",
+                                     start="3.12.1-slim"), self.finding("C")),
+        }
+        for name, (claim, finding) in cases.items():
+            out = self.verify([claim], [finding])
+            self.assertEqual(out["fixed"], [], name)
+            self.assertEqual([i["id"] for i in out["outstanding"]], ["C"], name)
+
+    def test_advisory_fixed_only_when_every_package_is(self):
+        (self.tree / "Dockerfile").write_text(DOCKERFILE.replace("deb12u2", "deb12u3"))
+        findings = [self.finding("D"), self.finding("D", package="libssl3")]
+        out = self.verify([self.claim("D")], findings)
+        self.assertEqual(out["fixed"], [])
+        self.assertIn("libssl3", out["outstanding"][0]["reason"])
 
 
 class Lockfiles(unittest.TestCase):

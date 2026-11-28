@@ -57,8 +57,10 @@ The model's output is treated as untrusted. The boundary is enforced in code:
 | Claude runs with `Read,Edit` only, a fresh environment holding no GitHub or Linear secrets, and turn and budget caps | `run.remediate` |
 | A root-owned managed settings file denies Bash, Write, web access and edits outside `repo/`, and blocks bypass mode | `managed-settings.json` |
 | A `PreToolUse` hook rejects any edit to a non-manifest file or a symlink, and fails closed | `edit_policy.py` |
-| Diff policy: image refs and version numbers only, no major upgrades, no new `RUN`/scripts/registries, at most five files | `policy.py`, `pr.check_diffs` |
-| The model's "fixed" claims are checked against the actual file contents | `pr.verify_claims` |
+| Diff policy, per file type: only the version field of an existing entry may change (a `FROM` image, a `RUN` `pkg=ver` pin, a dependency). `USER`, `EXPOSE`, modes, ports and URLs can't change at all. Only reported packages, at most five files | `policy.py`, `pr.check_diffs` |
+| No major upgrades (including runtime minors such as Python 3.12 to 3.13), no downgrades, and the operator and range style are kept. New pins and overrides are checked against the installed version | `policy.version_change_problem` |
+| A changed base image must be a tag and digest that `base_images.py` got from the registry | `policy._check_image` |
+| Each "fixed" claim must match a changed line for a reported package and reach the scanner's fixed version. A CVE counts as fixed only when every affected package is | `pr.verify_claims` |
 | Only scripts regenerate lockfiles, with `--ignore-scripts`. Resolved URLs must come from the expected registry | `lockfiles.py` |
 | The write token is minted only after every check passes. Commits go through the GraphQL API, so GitHub shows them as Verified | `github.py`, `pr.open_pull_request` |
 | Text that reaches tickets and PRs is stripped of mentions, links, HTML and slash commands | `policy.clean` |

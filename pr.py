@@ -3,6 +3,7 @@ import fnmatch
 import os
 import re
 import subprocess
+from difflib import SequenceMatcher
 from pathlib import Path, PurePosixPath
 from string import Template
 
@@ -119,30 +120,114 @@ def changed_files(git_dir, work_tree):
     return sorted(changed)
 
 
-def check_diffs(git_dir, work_tree, changed, packages):
-    """Only image references and version numbers may change. Enforced, not asked."""
+def check_diffs(git_dir, work_tree, changed, packages, base_image_entries=()):
+    """Only image references and version numbers may change. Enforced, not asked.
+
+    packages: policy.installed_versions(findings). base_image_entries:
+    context["base_images"], so a changed FROM must be a registry-verified candidate.
+    """
     problems = []
     for path in changed:
         before = git(git_dir, work_tree, "show", f"HEAD:{path}")
         after = (Path(work_tree) / path).read_text(encoding="utf-8")
-        problems += [f"{path}: {p}" for p in
-                     policy.check_change(path, before, after, packages)]
+        problems += [f"{path}: {p}" for p in policy.check_change(
+            path, before, after, packages, base_image_entries)]
     if problems:
         raise PolicyError("Diff policy rejected the change: " + "; ".join(problems[:20]))
 
 
-def verify_claims(result, changed, work_tree):
-    """Keep a "fixed" claim only if its file changed and now contains the new version."""
-    fixed, outstanding = [], list(result["outstanding"])
+def _has_token(line, text):
+    """text appears in line as a whole value, not inside a longer version."""
+    return bool(text) and re.search(
+        rf"(?<![\w.-]){re.escape(text)}(?![\w.-])", line) is not None
+
+
+def _changed_lines(before, after):
+    """(old, new) for each replaced line, and ("", new) for each added line."""
+    a, b = before.splitlines(), after.splitlines()
+    out = []
+    for tag, i1, i2, j1, j2 in SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        pairs = min(i2 - i1, j2 - j1)
+        out += [(a[i1 + k], b[j1 + k]) for k in range(pairs)]
+        out += [("", line) for line in b[j1 + pairs:j2]]
+    return out
+
+
+def _names(line, package, path, kind):
+    """Whether a changed line is about this package (or, for a base image, a FROM/ARG)."""
+    first = line.strip().upper()
+    if kind == "base_image":
+        return policy.is_dockerfile(path) and first.startswith(("FROM", "ARG"))
+    if PurePosixPath(path).name == "pom.xml":
+        return True  # <version> lines sit apart from their <artifactId>
+    wanted = re.escape(policy.normalise_name(package))
+    return re.search(rf"(?<![a-z0-9-]){wanted}(?![a-z0-9-])",
+                     policy.normalise_name(line)) is not None
+
+
+def _claim_problem(item, changed, diffs, occurrences):
+    key = (item["id"], policy.normalise_name(item.get("package", "")))
+    if key not in occurrences:
+        return "The claimed package is not affected by this advisory"
+    if item["file"] not in changed:
+        return "The claimed file was not changed"
+    to, before = item.get("to", ""), item.get("from", "")
+    lines = [new for old, new in diffs[item["file"]]
+             if _has_token(new, to) and not _has_token(old, to)
+             and (not old or not before or _has_token(old, before))
+             and _names(new, item["package"], item["file"], item["kind"])]
+    if not lines:
+        return "Claimed fix was not found in the diff"
+    if item["kind"] != "base_image" and not all(
+            policy.satisfies(to, f["fixed"]) for f in occurrences[key]):
+        return "The new version does not reach the fixed version"
+    return None
+
+
+def verify_claims(result, changed, git_dir, work_tree, findings):
+    """Keep a fix only if the diff proves it, and an advisory only if every
+    affected package is fixed.
+
+    A claim must name a package reported for that advisory, match a changed
+    line (from on the old line, to on the new one) and, for dependencies and
+    OS packages, reach the scanner's fixed version. Base-image claims rely on
+    the candidate check in check_diffs and on the rescan.
+    """
+    occurrences = {}
+    for f in findings:
+        occurrences.setdefault((f["id"], policy.normalise_name(f["package"])), []).append(f)
+    needed = {}
+    for advisory, package in occurrences:
+        needed.setdefault(advisory, set()).add(package)
+    diffs = {path: _changed_lines(git(git_dir, work_tree, "show", f"HEAD:{path}"),
+                                  (Path(work_tree) / path).read_text(encoding="utf-8"))
+             for path in changed}
+
+    verified, rejected = {}, {}
     for item in result["fixed"]:
-        path = Path(work_tree) / item["file"]
-        if (item["file"] in changed and item["to"]
-                and item["to"] in path.read_text(encoding="utf-8")):
-            fixed.append(item)
+        problem = _claim_problem(item, changed, diffs, occurrences)
+        if problem:
+            rejected.setdefault(item["id"], problem)
         else:
-            outstanding.append({"id": item["id"], "category": "other",
-                                "reason": "Claimed fix was not found in the diff"})
-    return {**result, "fixed": fixed, "outstanding": outstanding}
+            verified.setdefault(item["id"], []).append(item)
+
+    fixed = []
+    outstanding = {o["id"]: o for o in result["outstanding"]}
+    for advisory in sorted(set(verified) | set(rejected)):
+        claims = verified.get(advisory, [])
+        missing = needed.get(advisory, set()) - {
+            policy.normalise_name(c["package"]) for c in claims}
+        if claims and not missing:
+            fixed += claims
+            outstanding.pop(advisory, None)
+        else:
+            reason = rejected.get(advisory) or (
+                "Not every affected package was fixed: " + ", ".join(sorted(missing)))
+            outstanding[advisory] = {"id": advisory, "category": "other", "reason": reason}
+    return {**result, "fixed": fixed,
+            "outstanding": [outstanding[k] for k in sorted(outstanding)]}
 
 
 def advisory_link(finding_id):
@@ -158,12 +243,17 @@ def bullets(lines):
 
 
 def render_body(context, issue, result, files, needs_lock, meta):
-    fixed = {i["id"]: i for i in result["fixed"]}
+    fixed = {}
+    for i in result["fixed"]:
+        fixed.setdefault((i["id"], policy.normalise_name(i.get("package", ""))), i)
+        fixed.setdefault((i["id"], None), i)
     reasons = {i["id"]: i for i in result["outstanding"]}
     rows = []
     for f in context["findings"]:
-        if f["id"] in fixed:
-            state, note = "Fixed (unverified)", fixed[f["id"]]["change"]
+        claim = (fixed.get((f["id"], policy.normalise_name(f["package"])))
+                 or fixed.get((f["id"], None)))
+        if claim:
+            state, note = "Fixed (unverified)", claim["change"]
         else:
             item = reasons.get(f["id"], {})
             state = "Outstanding"
